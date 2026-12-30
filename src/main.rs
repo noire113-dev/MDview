@@ -43,6 +43,7 @@ const MAX_GALLERY_IMAGES: usize = 500;
 #[derive(Debug)]
 enum UserEvent {
     PageReady,
+    RevealWindowFallback,
     ShowToast(String),
     ExternalOpenRequest {
         paths: Vec<PathBuf>,
@@ -1139,9 +1140,12 @@ fn main() {
         .validated_window_bounds(event_loop.available_monitors());
     let start_maximized = saved_bounds.as_ref().is_some_and(|b| b.maximized);
     let mut last_normal_bounds = saved_bounds.clone();
+    let system_dark = system_prefers_dark_mode();
+    let initial_bg_rgba = initial_webview_background_rgba(system_dark);
     let mut win_builder = WindowBuilder::new()
         .with_title("mdview")
         .with_decorations(false)
+        .with_visible(false)
         .with_min_inner_size(win_snap::MIN_INNER_SIZE);
     if let Some(ref b) = saved_bounds {
         win_builder = win_builder
@@ -1154,13 +1158,10 @@ fn main() {
         .build(&event_loop)
         .expect("Failed to create window");
 
-    apply_windows_frameless_chrome(&window);
+    // Apply all Win32/DWM frameless styles while the window is still hidden so DWM never
+    // churns styles on a visible HWND during WebView2 cold initialization.
+    apply_windows_frameless_chrome(&window, system_dark);
     win_snap::ensure_win11_snap_styles(&window);
-    if start_maximized {
-        window.set_maximized(true);
-    } else if let Some(b) = win_snap::capture_normal_bounds(&window) {
-        last_normal_bounds = Some(b);
-    }
 
     // Keep WebView2 user data folder in %LOCALAPPDATA% (per-arch) so running from NAS/read-only dirs always works.
     let udf_dir = config::local_app_data_dir()
@@ -1462,6 +1463,7 @@ fn main() {
             }
             true
         })
+        .with_background_color(initial_bg_rgba)
         .with_url(DOCUMENT_URL);
 
     #[cfg(windows)]
@@ -1519,9 +1521,17 @@ fn main() {
     });
 
     let mut page_ready = false;
+    let mut window_revealed = false;
     let mut pending_render: Option<PendingRender> = None;
     let mut dialog_open = false;
     let mut nav_generation: u64 = 0;
+
+    // Guarantee the hidden startup window always appears even if WebView2 cold init stalls.
+    let reveal_proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(STARTUP_REVEAL_FALLBACK_MS));
+        let _ = reveal_proxy.send_event(UserEvent::RevealWindowFallback);
+    });
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -1533,10 +1543,12 @@ fn main() {
             } => {
                 // Stop accepting forwarded opens IMMEDIATELY before config save or WebView2 COM teardown.
                 drop(single_instance_guard.take());
-                if let Some(bounds) =
-                    win_snap::finalize_exit_bounds(&window, last_normal_bounds.as_ref())
-                {
-                    state.lock().unwrap().config.set_window_bounds(bounds);
+                if window_revealed {
+                    if let Some(bounds) =
+                        win_snap::finalize_exit_bounds(&window, last_normal_bounds.as_ref())
+                    {
+                        state.lock().unwrap().config.set_window_bounds(bounds);
+                    }
                 }
                 webview_opt = None;
                 *control_flow = ControlFlow::Exit;
@@ -1545,7 +1557,7 @@ fn main() {
                 event: WindowEvent::Moved(_),
                 ..
             } => {
-                if !window.is_minimized() {
+                if window_revealed && !window.is_minimized() {
                     if let Some(bounds) = win_snap::capture_normal_bounds(&window) {
                         last_normal_bounds = Some(bounds);
                     }
@@ -1555,6 +1567,9 @@ fn main() {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
+                if !window_revealed {
+                    return;
+                }
                 let hidden = size.width == 0 || size.height == 0 || window.is_minimized();
                 minimized.store(hidden, Ordering::Relaxed);
                 if hidden {
@@ -1572,10 +1587,12 @@ fn main() {
             }
             Event::UserEvent(UserEvent::WindowClose) => {
                 drop(single_instance_guard.take());
-                if let Some(bounds) =
-                    win_snap::finalize_exit_bounds(&window, last_normal_bounds.as_ref())
-                {
-                    state.lock().unwrap().config.set_window_bounds(bounds);
+                if window_revealed {
+                    if let Some(bounds) =
+                        win_snap::finalize_exit_bounds(&window, last_normal_bounds.as_ref())
+                    {
+                        state.lock().unwrap().config.set_window_bounds(bounds);
+                    }
                 }
                 webview_opt = None;
                 *control_flow = ControlFlow::Exit;
@@ -1590,10 +1607,6 @@ fn main() {
                 match user_event {
                 UserEvent::PageReady => {
                     page_ready = true;
-                    let maxed = window.is_maximized();
-                    let _ = webview.evaluate_script(&format!(
-                        "window.__mdviewSetMaximized && window.__mdviewSetMaximized({maxed});"
-                    ));
                     if let Some(pending) = pending_render.take() {
                         let payload = {
                             let st = state.lock().unwrap();
@@ -1603,11 +1616,41 @@ fn main() {
                         window.set_title(&format!("{} — mdview", payload.title));
                         render_view(webview, &payload);
                     }
+                    reveal_startup_window(
+                        &window,
+                        &mut window_revealed,
+                        start_maximized,
+                        &mut last_normal_bounds,
+                        &minimized,
+                        Some(webview),
+                    );
+                    let maxed = window.is_maximized();
+                    let _ = webview.evaluate_script(&format!(
+                        "window.__mdviewSetMaximized && window.__mdviewSetMaximized({maxed});"
+                    ));
+                }
+                UserEvent::RevealWindowFallback => {
+                    reveal_startup_window(
+                        &window,
+                        &mut window_revealed,
+                        start_maximized,
+                        &mut last_normal_bounds,
+                        &minimized,
+                        Some(webview),
+                    );
                 }
                 UserEvent::ShowToast(msg) => {
                     show_toast(webview, &msg);
                 }
                 UserEvent::ExternalOpenRequest { paths, fragment } => {
+                    reveal_startup_window(
+                        &window,
+                        &mut window_revealed,
+                        start_maximized,
+                        &mut last_normal_bounds,
+                        &minimized,
+                        Some(webview),
+                    );
                     win_snap::restore_and_focus_window(&window);
                     if paths.is_empty() {
                         return;
@@ -4328,8 +4371,84 @@ fn start_watching(
     Some(FileWatchHandle { _watcher: watcher })
 }
 
+const STARTUP_REVEAL_FALLBACK_MS: u64 = 2500;
+
+fn initial_webview_background_rgba(system_dark: bool) -> (u8, u8, u8, u8) {
+    if system_dark {
+        (17, 19, 23, 255) // #111317 dark --bg
+    } else {
+        (255, 255, 255, 255) // #ffffff light --bg
+    }
+}
+
 #[cfg(windows)]
-fn apply_windows_frameless_chrome(window: &Window) {
+fn system_prefers_dark_mode() -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW,
+    };
+
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let value_name: Vec<u16> = "AppsUseLightTheme".encode_utf16().chain([0]).collect();
+    let mut data: u32 = 1;
+    let mut data_size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value_name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut data as *mut u32).cast(),
+            &mut data_size,
+        )
+    };
+    status == ERROR_SUCCESS && data == 0
+}
+
+#[cfg(not(windows))]
+fn system_prefers_dark_mode() -> bool {
+    false
+}
+
+fn reveal_startup_window(
+    window: &Window,
+    window_revealed: &mut bool,
+    start_maximized: bool,
+    last_normal_bounds: &mut Option<config::WindowBounds>,
+    minimized: &AtomicBool,
+    webview: Option<&wry::WebView>,
+) {
+    if *window_revealed {
+        return;
+    }
+    *window_revealed = true;
+    if start_maximized {
+        window.set_maximized(true);
+        if !window.is_visible() {
+            window.set_visible(true);
+        }
+    } else {
+        window.set_visible(true);
+        if let Some(b) = win_snap::capture_normal_bounds(window) {
+            *last_normal_bounds = Some(b);
+        }
+    }
+    window.set_focus();
+    minimized.store(window.is_minimized(), Ordering::Relaxed);
+    if let Some(wv) = webview {
+        let maxed = window.is_maximized();
+        let _ = wv.evaluate_script(&format!(
+            "window.__mdviewSetMaximized && window.__mdviewSetMaximized({maxed});"
+        ));
+    }
+}
+
+#[cfg(windows)]
+fn apply_windows_frameless_chrome(window: &Window, system_dark: bool) {
     use tao::platform::windows::WindowExtWindows;
     use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -4338,11 +4457,19 @@ fn apply_windows_frameless_chrome(window: &Window) {
         ICON_BIG, ICON_SMALL, LoadIconW, SendMessageW, WM_SETICON,
     };
 
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_ROUND: u32 = 2;
 
     let hwnd = window.hwnd() as *mut core::ffi::c_void;
     unsafe {
+        let dark_mode: i32 = if system_dark { 1 } else { 0 };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_mode as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
         // Keep native Windows 11 rounded corners and subtle drop shadow on frameless window
         let pref: u32 = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
@@ -4370,7 +4497,7 @@ fn apply_windows_frameless_chrome(window: &Window) {
 }
 
 #[cfg(not(windows))]
-fn apply_windows_frameless_chrome(_window: &Window) {}
+fn apply_windows_frameless_chrome(_window: &Window, _system_dark: bool) {}
 
 fn start_native_resize(window: &Window, dir: &str) {
     let direction = match dir {
@@ -5393,5 +5520,12 @@ mod tests {
         assert!(!is_remote_image_url("http://mdlocal.localhost/__mdview_abs__/bad"));
         assert!(!is_remote_image_url("https://mdlocal.localhost/foo.png"));
         assert!(is_remote_image_url("https://example.com/photo.png?id=2"));
+    }
+
+    #[test]
+    fn startup_background_matches_theme_palette() {
+        assert_eq!(initial_webview_background_rgba(true), (17, 19, 23, 255));
+        assert_eq!(initial_webview_background_rgba(false), (255, 255, 255, 255));
+        assert!(STARTUP_REVEAL_FALLBACK_MS >= 1500 && STARTUP_REVEAL_FALLBACK_MS <= 5000);
     }
 }
