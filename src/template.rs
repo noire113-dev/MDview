@@ -3304,7 +3304,7 @@ body.dragging .drop-overlay {{
 
   function post(cmd, payload) {{
     if (window.ipc) {{
-      if (cmd === 'open_link' || cmd === 'open_image' || cmd === 'open_recent_file') {{
+      if (cmd === 'open_link' || cmd === 'open_image' || cmd === 'open_recent_file' || cmd === 'back' || cmd === 'forward') {{
         payload = {{ source_tab_id: activeTabId, ...payload }};
       }}
       window.ipc.postMessage(JSON.stringify({{ cmd, payload }}));
@@ -3951,16 +3951,24 @@ body.dragging .drop-overlay {{
     const backBtn = ui('mdview-ui-btn-back');
     const fwdBtn = ui('mdview-ui-btn-forward');
     if (backBtn) {{
+      const backLabel = isImageTab && canBack
+        ? (backTitle ? `문서로 돌아가기: ${{backTitle}}` : '문서로 돌아가기')
+        : (backTitle ? `이전 문서: ${{backTitle}}` : '이전 문서');
       backBtn.disabled = !canBack;
-      backBtn.dataset.tip = backTitle ? `이전 문서: ${{backTitle}}` : '이전 문서';
+      backBtn.dataset.tip = backLabel;
       backBtn.dataset.key = 'Alt+←';
+      backBtn.setAttribute('aria-label', backLabel);
       backBtn.removeAttribute('title');
+      if (backBtn.disabled && pillTipTarget === backBtn) hidePillTip();
     }}
     if (fwdBtn) {{
+      const fwdLabel = forwardTitle ? `다음 문서: ${{forwardTitle}}` : '다음 문서';
       fwdBtn.disabled = !canForward;
-      fwdBtn.dataset.tip = forwardTitle ? `다음 문서: ${{forwardTitle}}` : '다음 문서';
+      fwdBtn.dataset.tip = fwdLabel;
       fwdBtn.dataset.key = 'Alt+→';
+      fwdBtn.setAttribute('aria-label', fwdLabel);
       fwdBtn.removeAttribute('title');
+      if (fwdBtn.disabled && pillTipTarget === fwdBtn) hidePillTip();
     }}
   }}
 
@@ -4039,6 +4047,10 @@ body.dragging .drop-overlay {{
   }});
 
   document.addEventListener('auxclick', (e) => {{
+    if (e.button === 3 || e.button === 4) {{
+      e.preventDefault();
+      return;
+    }}
     if (e.button !== 1) return;
     const a = closestLink(e.target);
     if (!a) return;
@@ -4245,13 +4257,17 @@ body.dragging .drop-overlay {{
     if (data.editor_info) editorInfo = data.editor_info;
     if (editBtnEl) editBtnEl.disabled = !hasLocalFile;
 
+    const wasImageTab = isImageTab;
+    const nextIsImageTab = data.kind === 'image' && !!data.image;
+    isImageTab = nextIsImageTab;
+
     document.title = data.title || 'mdview';
     ui('mdview-ui-doc-title').textContent = data.title || 'mdview';
     ui('mdview-ui-doc-meta').textContent = data.meta || '';
     updateNavButtons(!!data.can_back, data.back_title || '', !!data.can_forward, data.forward_title || '');
     renderTabs(data.tabs || []);
 
-    if (data.kind === 'image' && data.image) {{
+    if (nextIsImageTab) {{
       isCodeTab = false;
       document.body.classList.remove('is-code-tab');
       if (findOpen) closeFindBar();
@@ -4263,7 +4279,7 @@ body.dragging .drop-overlay {{
       const restored = ux ? ux.onRenderState(data) : null;
       loadImageTabView(data.image, restored);
     }} else {{
-      if (isImageTab) {{
+      if (wasImageTab) {{
         imgViewEl.removeAttribute('src');
         activeImage.src = activeImage.pathDisplay = activeImage.loadedMeta = '';
       }}
@@ -4325,6 +4341,12 @@ body.dragging .drop-overlay {{
     if (ux) ux.setTabs(tabs || []);
     if (isImageTab && activeImage.loadedMeta) updateActiveTabMetaTip(activeImage.loadedMeta);
     if (isImageTab && activeImage.fitMode) fitActiveImage();
+  }};
+
+  window.__mdviewSetNavState = (nav) => {{
+    if (!nav) return;
+    updateNavButtons(!!nav.can_back, nav.back_title || '', !!nav.can_forward, nav.forward_title || '');
+    if (ux) ux.setHostNavState(!!nav.can_back, nav.back_title || '', !!nav.can_forward, nav.forward_title || '');
   }};
 
   window.__mdviewScrollTo = (frag) => {{

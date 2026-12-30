@@ -77,6 +77,7 @@ enum UserEvent {
         request: ImageRequest,
         current_scroll_y: f64,
         trusted: bool,
+        from_document: bool,
         source_tab_id: Option<u64>,
     },
     OpenCode {
@@ -165,9 +166,11 @@ enum UserEvent {
     },
     GoBack {
         current_scroll_y: f64,
+        source_tab_id: Option<u64>,
     },
     GoForward {
         current_scroll_y: f64,
+        source_tab_id: Option<u64>,
     },
     DragHover(bool),
     WindowDrag,
@@ -319,6 +322,14 @@ struct ViewStatePayload {
     editor_info: EditorInfo,
 }
 
+#[derive(Serialize)]
+struct NavStatePayload {
+    can_back: bool,
+    back_title: Option<String>,
+    can_forward: bool,
+    forward_title: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct HistoryEntry {
     path: PathBuf,
@@ -401,6 +412,7 @@ struct TabState {
     scroll_y: f64,
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
+    opener_tab_id: Option<u64>,
 }
 
 impl TabState {
@@ -515,6 +527,54 @@ impl AppState {
         self.view_payload(scroll_y, fragment, toast, true)
     }
 
+    fn image_opener_tab(&self, tab: &TabState) -> Option<&TabState> {
+        if !matches!(tab.content, TabContent::Image(_)) {
+            return None;
+        }
+        let opener_id = tab.opener_tab_id?;
+        if opener_id == tab.id {
+            return None;
+        }
+        self.tabs.iter().find(|t| t.id == opener_id)
+    }
+
+    fn nav_state_for_active(&self) -> NavStatePayload {
+        let Some(tab) = self.active_tab() else {
+            return NavStatePayload {
+                can_back: false,
+                back_title: None,
+                can_forward: false,
+                forward_title: None,
+            };
+        };
+        if let Some(opener) = self.image_opener_tab(tab) {
+            return NavStatePayload {
+                can_back: true,
+                back_title: Some(opener.title().to_owned()),
+                can_forward: false,
+                forward_title: None,
+            };
+        }
+        let back_title = tab
+            .back_stack
+            .last()
+            .and_then(|e| e.path.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_owned());
+        let forward_title = tab
+            .forward_stack
+            .last()
+            .and_then(|e| e.path.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_owned());
+        NavStatePayload {
+            can_back: !tab.back_stack.is_empty(),
+            back_title,
+            can_forward: !tab.forward_stack.is_empty(),
+            forward_title,
+        }
+    }
+
     fn view_payload(
         &self,
         scroll_y: Option<f64>,
@@ -531,18 +591,7 @@ impl AppState {
                 .map(|p| strip_verbatim_prefix(p).display().to_string())
                 .unwrap_or_else(|| tab.path_display().to_owned());
             let active_tab_id = Some(tab.id);
-            let back_title = tab
-                .back_stack
-                .last()
-                .and_then(|e| e.path.file_name())
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_owned());
-            let forward_title = tab
-                .forward_stack
-                .last()
-                .and_then(|e| e.path.file_name())
-                .and_then(|n| n.to_str())
-                .map(|s| s.to_owned());
+            let nav = self.nav_state_for_active();
             match &tab.content {
                 TabContent::Markdown(doc) => {
                     let meta = format!(
@@ -563,10 +612,10 @@ impl AppState {
                         body_html: doc.body_html.clone(),
                         toc_html: render_toc_html(&doc.toc),
                         image: None,
-                        can_back: !tab.back_stack.is_empty(),
-                        back_title,
-                        can_forward: !tab.forward_stack.is_empty(),
-                        forward_title,
+                        can_back: nav.can_back,
+                        back_title: nav.back_title,
+                        can_forward: nav.can_forward,
+                        forward_title: nav.forward_title,
                         tabs: self.tab_summaries(),
                         recent_files: Vec::new(),
                         scroll_y,
@@ -594,10 +643,10 @@ impl AppState {
                         body_html: doc.body_html.clone(),
                         toc_html: String::new(),
                         image: None,
-                        can_back: !tab.back_stack.is_empty(),
-                        back_title,
-                        can_forward: !tab.forward_stack.is_empty(),
-                        forward_title,
+                        can_back: nav.can_back,
+                        back_title: nav.back_title,
+                        can_forward: nav.can_forward,
+                        forward_title: nav.forward_title,
                         tabs: self.tab_summaries(),
                         recent_files: Vec::new(),
                         scroll_y,
@@ -626,10 +675,10 @@ impl AppState {
                         gallery_id: img.gallery.id,
                         image_gallery_index: img.gallery_index,
                     }),
-                    can_back: !tab.back_stack.is_empty(),
-                    back_title,
-                    can_forward: !tab.forward_stack.is_empty(),
-                    forward_title,
+                    can_back: nav.can_back,
+                    back_title: nav.back_title,
+                    can_forward: nav.can_forward,
+                    forward_title: nav.forward_title,
                     tabs: self.tab_summaries(),
                     recent_files: Vec::new(),
                     scroll_y: Some(0.0),
@@ -757,6 +806,7 @@ impl AppState {
             scroll_y: 0.0,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            opener_tab_id: None,
         });
         self.tabs.len() - 1
     }
@@ -840,6 +890,7 @@ impl AppState {
         last_modified: Option<SystemTime>,
         current_scroll_y: f64,
         source_tab_id: Option<u64>,
+        opener_tab_id: Option<u64>,
     ) -> usize {
         if let Some(cur) = self.active_tab_mut() {
             if source_tab_id.is_none() || source_tab_id == Some(cur.id) {
@@ -847,6 +898,7 @@ impl AppState {
             }
         }
         let idx = self.append_tab(file_path, remote_key, TabContent::Image(img), last_modified);
+        self.tabs[idx].opener_tab_id = opener_tab_id;
         self.active_tab = Some(idx);
         idx
     }
@@ -911,6 +963,12 @@ impl AppState {
             return (false, self.active_tab);
         }
         let removed = self.tabs.remove(close_idx);
+        let removed_id = removed.id;
+        for tab in &mut self.tabs {
+            if tab.opener_tab_id == Some(removed_id) {
+                tab.opener_tab_id = None;
+            }
+        }
         if !detached && let Some(closed) = removed.into_closed() {
             self.restore_closed_tab(closed, false);
         }
@@ -951,7 +1009,8 @@ impl AppState {
             let excess = self.closed_tabs.len() - 16;
             self.closed_tabs.drain(0..excess);
         }
-        if let Some(tab) = kept {
+        if let Some(mut tab) = kept {
+            tab.opener_tab_id = None;
             self.tabs.push(tab);
             self.active_tab = Some(0);
             true
@@ -1238,11 +1297,13 @@ fn main() {
                     }
                     "open_image" => {
                         if let Some(request) = msg.payload.and_then(ImageRequest::from_ipc) {
+                            let from_document = !request.replace_tab;
                             let _ = ipc_proxy.send_event(UserEvent::OpenImage {
                                 recent_generation: None,
                                 request,
                                 current_scroll_y: scroll_y,
                                 trusted: false,
+                                from_document,
                                 source_tab_id,
                             });
                         }
@@ -1347,11 +1408,13 @@ fn main() {
                     "back" => {
                         let _ = ipc_proxy.send_event(UserEvent::GoBack {
                             current_scroll_y: scroll_y,
+                            source_tab_id,
                         });
                     }
                     "forward" => {
                         let _ = ipc_proxy.send_event(UserEvent::GoForward {
                             current_scroll_y: scroll_y,
+                            source_tab_id,
                         });
                     }
                     "switch_tab" => {
@@ -1840,6 +1903,7 @@ fn main() {
                                     request: ImageRequest::single(url),
                                     current_scroll_y,
                                     trusted: true,
+                                    from_document: false,
                                     source_tab_id: None,
                                 });
                             }
@@ -1901,6 +1965,7 @@ fn main() {
                                 request: ImageRequest::single(url),
                                 current_scroll_y,
                                 trusted: true,
+                                from_document: true,
                                 source_tab_id: origin_tab_id,
                             });
                         } else if is_text_code_ext(&path) {
@@ -1923,12 +1988,19 @@ fn main() {
                     request,
                     current_scroll_y,
                     trusted,
+                    from_document,
                     source_tab_id,
                 } => {
                     nav_generation = nav_generation.wrapping_add(1);
                     let replacing = request.replace_tab;
                     match open_image(
-                        &state, request, trusted, source_tab_id, current_scroll_y, nav_generation,
+                        &state,
+                        request,
+                        trusted,
+                        from_document,
+                        source_tab_id,
+                        current_scroll_y,
+                        nav_generation,
                     ) {
                         Ok(ImageOpen::Display(payload)) => {
                             window.set_title(&format!("{} — mdview", payload.title));
@@ -2272,8 +2344,10 @@ fn main() {
                         let scroll = active.scroll_y;
                         if kept_active && !refreshed && page_ready {
                             let tabs = st.tab_summaries();
+                            let nav = st.nav_state_for_active();
                             drop(st);
                             set_tabs(webview, &tabs);
+                            set_nav_state(webview, &nav);
                             return;
                         }
                         st.build_view_payload(Some(scroll), None, None)
@@ -2510,10 +2584,19 @@ fn main() {
                         source_tab_id,
                     });
                 }
-                UserEvent::GoBack { current_scroll_y } | UserEvent::GoForward { current_scroll_y } => {
+                UserEvent::GoBack {
+                    current_scroll_y,
+                    source_tab_id,
+                }
+                | UserEvent::GoForward {
+                    current_scroll_y,
+                    source_tab_id,
+                } => {
                     nav_generation = nav_generation.wrapping_add(1);
                     let forward = matches!(user_event, UserEvent::GoForward { .. });
-                    if let Some(payload) = navigate_history(&state, forward, current_scroll_y) {
+                    if let Some(payload) =
+                        navigate_history(&state, forward, current_scroll_y, source_tab_id)
+                    {
                         window.set_title(&format!("{} — mdview", payload.title));
                         watcher_slot = watch_active_tab(&state, &proxy);
                         deliver_view(webview, &payload, page_ready, &mut pending_render);
@@ -2553,6 +2636,7 @@ fn main() {
                                 current_scroll_y,
                                 source_tab_id,
                                 trusted: true,
+                                from_document: false,
                             });
                         }
                         return;
@@ -2744,7 +2828,7 @@ fn main() {
                     enum CloseOutcome {
                         NoOp,
                         ExitApp,
-                        TabsOnly(Vec<TabSummary>),
+                        TabsOnly(Vec<TabSummary>, NavStatePayload),
                         SwitchTo(ViewStatePayload),
                     }
                     let outcome = {
@@ -2768,7 +2852,10 @@ fn main() {
                                 }
                                 let (active_changed, new_active) = st.close_tab_at(idx, detached);
                                 if !active_changed {
-                                    CloseOutcome::TabsOnly(st.tab_summaries())
+                                    CloseOutcome::TabsOnly(
+                                        st.tab_summaries(),
+                                        st.nav_state_for_active(),
+                                    )
                                 } else if let Some(next_idx) = new_active {
                                     refresh_tab_if_stale(&mut st.tabs[next_idx]);
                                     let scroll = st.tabs[next_idx].scroll_y;
@@ -2793,7 +2880,12 @@ fn main() {
                             webview_opt = None;
                             *control_flow = ControlFlow::Exit;
                         }
-                        CloseOutcome::TabsOnly(tabs) => set_tabs(webview, &tabs),
+                        CloseOutcome::TabsOnly(tabs, nav) => {
+                            if page_ready {
+                                set_tabs(webview, &tabs);
+                                set_nav_state(webview, &nav);
+                            }
+                        }
                         CloseOutcome::SwitchTo(payload) => {
                             window.set_title(&format!("{} — mdview", payload.title));
                             watcher_slot = watch_active_tab(&state, &proxy);
@@ -2975,6 +3067,14 @@ fn set_tabs(webview: &wry::WebView, tabs: &[TabSummary]) {
     }
 }
 
+fn set_nav_state(webview: &wry::WebView, nav: &NavStatePayload) {
+    if let Ok(json) = serde_json::to_string(nav) {
+        let _ = webview.evaluate_script(&format!(
+            "window.__mdviewSetNavState && window.__mdviewSetNavState({json});"
+        ));
+    }
+}
+
 fn render_view(webview: &wry::WebView, payload: &ViewStatePayload) {
     if let Ok(json) = serde_json::to_string(payload) {
         let _ = webview.evaluate_script(&format!(
@@ -3104,6 +3204,7 @@ fn open_image(
     state: &Mutex<AppState>,
     mut request: ImageRequest,
     trusted: bool,
+    from_document: bool,
     source_tab_id: Option<u64>,
     current_scroll_y: f64,
     generation: u64,
@@ -3220,6 +3321,14 @@ fn open_image(
     let mtime = path.as_deref().and_then(file_mtime);
     let remote_key = path.is_none().then(|| img.src_url.clone());
     let mut st = state.lock().unwrap();
+    let opener_tab_id = if !request.replace_tab && from_document {
+        source_tab_id.filter(|&id| {
+            st.find_tab_by_id(id)
+                .is_some_and(|i| !matches!(st.tabs[i].content, TabContent::Image(_)))
+        })
+    } else {
+        None
+    };
     let existing = if request.replace_tab {
         st.active_tab
     } else if let Some(canonical) = &path {
@@ -3243,6 +3352,11 @@ fn open_image(
         tab.remote_key = remote_key;
         tab.content = TabContent::Image(img);
         tab.last_modified = mtime;
+        if let Some(opener) = opener_tab_id
+            && opener != tab.id
+        {
+            tab.opener_tab_id = Some(opener);
+        }
         st.active_tab = Some(idx);
     } else {
         st.open_image_in_new_tab(
@@ -3252,6 +3366,7 @@ fn open_image(
             mtime,
             current_scroll_y,
             source_tab_id,
+            opener_tab_id,
         );
     }
     Ok(ImageOpen::Display(Box::new(st.view_payload(
@@ -3719,7 +3834,33 @@ fn navigate_history(
     state: &Mutex<AppState>,
     forward: bool,
     current_scroll_y: f64,
+    source_tab_id: Option<u64>,
 ) -> Option<ViewStatePayload> {
+    {
+        let mut st = state.lock().unwrap();
+        let active_idx = st.active_tab?;
+        if source_tab_id.is_some() && Some(st.tabs[active_idx].id) != source_tab_id {
+            return None;
+        }
+        if !forward && matches!(st.tabs[active_idx].content, TabContent::Image(_)) {
+            let opener_id = st.tabs[active_idx].opener_tab_id?;
+            let opener_idx = st.find_tab_by_id(opener_id)?;
+            if opener_idx == active_idx {
+                return None;
+            }
+            let removed = st.tabs.remove(active_idx);
+            for tab in &mut st.tabs {
+                if tab.opener_tab_id == Some(removed.id) {
+                    tab.opener_tab_id = None;
+                }
+            }
+            let next_idx = st.find_tab_by_id(opener_id)?;
+            st.active_tab = Some(next_idx);
+            refresh_tab_if_stale(&mut st.tabs[next_idx]);
+            let scroll = st.tabs[next_idx].scroll_y;
+            return Some(st.build_view_payload(Some(scroll), None, None));
+        }
+    }
     let mut skipped = None;
     loop {
         let entry = {
@@ -4849,6 +4990,7 @@ mod tests {
                 request: ImageRequest::single("recent.png".into()),
                 current_scroll_y: 0.0,
                 trusted: true,
+                from_document: false,
             },
         ];
         for request in &requests {
@@ -4966,16 +5108,16 @@ mod tests {
                 entry(&big),
             ]);
             let state = Mutex::new(st);
-            let arrived = navigate_history(&state, forward, 456.0).unwrap();
+            let arrived = navigate_history(&state, forward, 456.0, None).unwrap();
             assert!(arrived.toast.unwrap().contains("locked.md"));
             assert!(arrived.can_back && arrived.can_forward);
             assert_eq!(arrived.scroll_y, Some(123.0));
-            let exhausted = navigate_history(&state, forward, 12.0).unwrap();
+            let exhausted = navigate_history(&state, forward, 12.0, None).unwrap();
             assert!(exhausted.toast.unwrap().contains("huge.md"));
             assert_eq!(exhausted.can_forward, !forward);
             assert_eq!(exhausted.can_back, forward);
             assert_eq!(exhausted.scroll_y, Some(12.0));
-            assert!(navigate_history(&state, forward, 12.0).is_none());
+            assert!(navigate_history(&state, forward, 12.0, None).is_none());
             let st = state.lock().unwrap();
             assert_eq!(st.current_file(), Some(&valid));
             let tab = st.active_tab().unwrap();
@@ -5012,7 +5154,7 @@ mod tests {
         );
         st.open_in_tab(b.clone(), dummy_doc("b.md"), None, false, true, 0.0);
         let state = Mutex::new(st);
-        let back = navigate_history(&state, false, 100.0).unwrap();
+        let back = navigate_history(&state, false, 100.0, None).unwrap();
         assert!(back.toast.is_some() && !back.can_back && back.can_forward);
         assert_eq!(back.scroll_y, Some(42.0));
         assert_eq!(state.lock().unwrap().current_file(), Some(&a));
@@ -5027,7 +5169,7 @@ mod tests {
                 scroll_y: 0.0,
                 fragment: None,
             });
-        let next = navigate_history(&state, true, 15.0).unwrap();
+        let next = navigate_history(&state, true, 15.0, None).unwrap();
         assert!(next.toast.is_some() && next.can_back && !next.can_forward);
         assert_eq!(next.scroll_y, Some(100.0));
         assert_eq!(state.lock().unwrap().current_file(), Some(&b));
@@ -5122,7 +5264,7 @@ mod tests {
             gallery: Arc::default(),
             gallery_index: 0,
         };
-        st.open_image_in_new_tab(Some(img_path.clone()), None, img_doc, None, 33.0, None);
+        st.open_image_in_new_tab(Some(img_path.clone()), None, img_doc, None, 33.0, None, None);
         assert_eq!(st.tabs.len(), 2);
         assert_eq!(st.active_tab, Some(1));
         assert_eq!(st.find_tab_by_path(&img_path), Some(1));
@@ -5223,7 +5365,7 @@ mod tests {
         let request = ImageRequest::from_ipc(step.clone()).unwrap();
         assert!(request.src.is_none() && request.image_gallery.is_empty());
         assert!(matches!(
-            open_image(&state, request, false, Some(100), 0.0, 9).unwrap(),
+            open_image(&state, request, false, false, Some(100), 0.0, 9).unwrap(),
             ImageOpen::Stale
         ));
         let payload = display_image(&state, step.clone(), 9);
@@ -5245,7 +5387,7 @@ mod tests {
         });
         let request = ImageRequest::from_ipc(reverse.clone()).unwrap();
         assert!(matches!(
-            open_image(&state, request, false, Some(1), 0.0, 10).unwrap(),
+            open_image(&state, request, false, false, Some(1), 0.0, 10).unwrap(),
             ImageOpen::CacheMiss {
                 tab_id: 1,
                 gallery_id: 8,
@@ -5313,8 +5455,9 @@ mod tests {
         id: u64,
     ) -> ViewStatePayload {
         let request = ImageRequest::from_ipc(payload).unwrap();
+        let from_document = !request.replace_tab;
         let source = state.lock().unwrap().active_tab().map(|t| t.id);
-        let result = open_image(state, request, false, source, 0.0, id).unwrap();
+        let result = open_image(state, request, false, from_document, source, 0.0, id).unwrap();
         let ImageOpen::Display(view) = result else {
             panic!("expected an image render")
         };
@@ -5527,5 +5670,122 @@ mod tests {
         assert_eq!(initial_webview_background_rgba(true), (17, 19, 23, 255));
         assert_eq!(initial_webview_background_rgba(false), (255, 255, 255, 255));
         assert!(STARTUP_REVEAL_FALLBACK_MS >= 1500 && STARTUP_REVEAL_FALLBACK_MS <= 5000);
+    }
+
+    #[test]
+    fn image_tab_back_closes_photo_and_returns_to_opener_document() {
+        let mut st = AppState::new();
+        let doc_a = PathBuf::from(r"C:\docs\a.md");
+        let doc_b = PathBuf::from(r"C:\docs\b.md");
+        let doc_prev = PathBuf::from(r"C:\docs\prev.md");
+
+        st.open_in_tab(doc_prev.clone(), dummy_doc("prev.md"), None, true, false, 0.0);
+        st.open_in_tab(doc_a.clone(), dummy_doc("a.md"), None, false, true, 120.0);
+        st.open_in_tab(doc_b.clone(), dummy_doc("b.md"), None, true, false, 0.0);
+        let doc_a_id = st.tabs[0].id;
+        let doc_b_id = st.tabs[1].id;
+        // Switch back to Doc A before clicking an embedded image.
+        st.active_tab = Some(0);
+        let state = Mutex::new(st);
+
+        let urls = vec![
+            "https://example.com/1.png".to_owned(),
+            "https://example.com/2.png".to_owned(),
+        ];
+        let req = ImageRequest::from_ipc(serde_json::json!({
+            "src": urls[0],
+            "image_gallery": urls,
+            "image_gallery_index": 0,
+        }))
+        .unwrap();
+        let ImageOpen::Display(opened) =
+            open_image(&state, req, false, true, Some(doc_a_id), 640.0, 1).unwrap()
+        else {
+            panic!("expected image display");
+        };
+        let img_tab_id = opened.active_tab_id.unwrap();
+        assert_eq!(opened.kind, "image");
+        assert!(opened.can_back);
+        assert_eq!(opened.back_title.as_deref(), Some("a.md"));
+        assert!(!opened.can_forward);
+
+        // Stepping through the gallery preserves the opener document link.
+        let step = ImageRequest::from_ipc(serde_json::json!({
+            "replace_active": true,
+            "image_gallery_index": 1,
+            "step_dir": 1,
+            "gallery_id": 1,
+        }))
+        .unwrap();
+        let ImageOpen::Display(stepped) =
+            open_image(&state, step, false, false, Some(img_tab_id), 0.0, 2).unwrap()
+        else {
+            panic!("expected gallery step");
+        };
+        assert_eq!(stepped.active_tab_id, Some(img_tab_id));
+        assert!(stepped.can_back);
+        assert_eq!(stepped.back_title.as_deref(), Some("a.md"));
+
+        // Reordering the image tab to index 0 (left of Doc A) must still return to Doc A.
+        assert!(state.lock().unwrap().reorder_tab(img_tab_id, 0));
+
+        // Pressing Back closes the image tab without polluting closed_tabs and returns to Doc A at scroll 640.
+        let returned = navigate_history(&state, false, 0.0, Some(img_tab_id)).unwrap();
+        assert_eq!(returned.kind, "markdown");
+        assert_eq!(returned.active_tab_id, Some(doc_a_id));
+        assert_eq!(returned.title, "a.md");
+        assert_eq!(returned.scroll_y, Some(640.0));
+        assert!(returned.can_back);
+        assert_eq!(returned.back_title.as_deref(), Some("prev.md"));
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.tabs.len(), 2);
+            assert!(st.find_tab_by_id(img_tab_id).is_none());
+            assert!(st.closed_tabs.is_empty());
+        }
+
+        // Duplicate/bounce Back carrying the closed image tab's source_tab_id must NOT pop Doc A's history.
+        assert!(navigate_history(&state, false, 640.0, Some(img_tab_id)).is_none());
+        assert_eq!(state.lock().unwrap().active_tab().unwrap().id, doc_a_id);
+
+        // Standalone image (from_document = false) must NOT enable Back or close on Back.
+        let standalone_req = ImageRequest::single("https://example.com/standalone.png".to_owned());
+        let ImageOpen::Display(standalone) =
+            open_image(&state, standalone_req, true, false, Some(doc_a_id), 10.0, 3).unwrap()
+        else {
+            panic!("expected standalone image");
+        };
+        let standalone_id = standalone.active_tab_id.unwrap();
+        assert!(!standalone.can_back);
+        assert_eq!(standalone.back_title, None);
+        assert!(navigate_history(&state, false, 0.0, Some(standalone_id)).is_none());
+        assert_eq!(state.lock().unwrap().tabs.len(), 3);
+
+        // Re-clicking that already-open image from Doc B links it to Doc B.
+        {
+            let mut st = state.lock().unwrap();
+            st.active_tab = st.find_tab_by_id(doc_b_id);
+        }
+        let reclick = ImageRequest::single("https://example.com/standalone.png".to_owned());
+        let ImageOpen::Display(linked) =
+            open_image(&state, reclick, false, true, Some(doc_b_id), 250.0, 4).unwrap()
+        else {
+            panic!("expected reclick image");
+        };
+        assert_eq!(linked.active_tab_id, Some(standalone_id));
+        assert!(linked.can_back);
+        assert_eq!(linked.back_title.as_deref(), Some("b.md"));
+
+        // Closing Doc B in the background immediately clears opener_tab_id and disables Back.
+        {
+            let mut st = state.lock().unwrap();
+            let b_idx = st.find_tab_by_id(doc_b_id).unwrap();
+            let (active_changed, _) = st.close_tab_at(b_idx, false);
+            assert!(!active_changed);
+            let nav = st.nav_state_for_active();
+            assert!(!nav.can_back);
+            assert_eq!(nav.back_title, None);
+        }
+        assert!(navigate_history(&state, false, 0.0, Some(standalone_id)).is_none());
     }
 }

@@ -1573,3 +1573,92 @@ test('pending vendor scripts shield new UMD ids on document switches and live up
     assert.equal(chart.id, 'module');
   });
 });
+
+test('image tab shows return-to-document back tooltip and disables when opener closes', () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const posted = [];
+  const btnBack = {
+    disabled: true,
+    dataset: { tipMode: 'pill', tip: '이전 문서', key: 'Alt+←' },
+    title: '',
+    removeAttribute(attr) { if (attr === 'title') this.title = ''; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const btnForward = {
+    disabled: true,
+    dataset: { tipMode: 'pill', tip: '다음 문서', key: 'Alt+→' },
+    title: '',
+    removeAttribute(attr) { if (attr === 'title') this.title = ''; },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    documentElement: { removeAttribute() {}, setAttribute() {}, style: { setProperty() {} } },
+    body: { classList: { contains: () => false, toggle() {}, add() {}, remove() {} } },
+    activeElement: null,
+    getElementById: () => null,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    scrollY: 0,
+    innerWidth: 1200,
+    innerHeight: 800,
+    scrollTo() {},
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  };
+
+  try {
+    let isImg = false;
+    let tabId = 1;
+    const controller = ux.createMdviewUx({
+      elements: { btnBack, btnForward },
+      post: (cmd, payload) => posted.push({ cmd, payload }),
+      getIsImageTab: () => isImg,
+      getActiveTabId: () => tabId,
+    });
+    controller.init({ has_doc: true, kind: 'markdown', active_tab_id: 1 });
+
+    // Transition into an image tab opened from guide.md (even before host toggles isImg)
+    tabId = 2;
+    controller.onRenderState({
+      has_doc: true,
+      kind: 'image',
+      active_tab_id: 2,
+      can_back: true,
+      back_title: 'guide.md',
+      can_forward: false,
+      forward_title: '',
+      image: { src_url: 'https://example.com/a.png', image_gallery: [], image_gallery_index: 0 },
+    });
+    isImg = true;
+
+    assert.equal(btnBack.disabled, false);
+    assert.equal(btnBack.dataset.tip, '문서로 돌아가기: guide.md');
+    assert.equal(controller.canGoBack(), true);
+    assert.equal(controller.goBackOrPost(), false);
+    assert.equal(posted.at(-1).cmd, 'back');
+
+    // Background opener tab closes -> nav state updates immediately without rerendering image
+    controller.setHostNavState(false, '', false, '');
+    assert.equal(btnBack.disabled, true);
+    assert.equal(btnBack.dataset.tip, '이전 문서');
+    assert.equal(controller.canGoBack(), false);
+
+    controller.destroy();
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
+test('inline viewer script tags back/forward IPC with source_tab_id, guards side-button auxclick, and exposes __mdviewSetNavState', () => {
+  assert.match(viewerScript, /cmd === 'back' \|\| cmd === 'forward'/);
+  assert.match(viewerScript, /addEventListener\('auxclick'[\s\S]*?e\.button === 3 \|\| e\.button === 4[\s\S]*?e\.preventDefault\(\)/);
+  assert.match(viewerScript, /window\.__mdviewSetNavState = \(nav\) =>/);
+  assert.match(viewerScript, /문서로 돌아가기: \$\{backTitle\}/);
+});

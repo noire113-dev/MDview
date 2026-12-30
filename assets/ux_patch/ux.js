@@ -1487,8 +1487,9 @@
 
     function syncNavButtonsUi() {
       const tabId = getActiveTabIdNow();
-      const localBack = anchorHistory.canBack(tabId);
-      const localFwd = anchorHistory.canForward(tabId);
+      const isImg = currentKind === 'image' || isImageTabNow();
+      const localBack = !isImg && anchorHistory.canBack(tabId);
+      const localFwd = !isImg && anchorHistory.canForward(tabId);
       const backBtn = el('btnBack');
       const fwdBtn = el('btnForward');
 
@@ -1496,9 +1497,12 @@
         backBtn.disabled = !(hostNavState.canBack || localBack);
         const label = localBack
           ? '이전 위치로 돌아가기'
+          : isImg && hostNavState.canBack
+          ? (hostNavState.backTitle ? `문서로 돌아가기: ${hostNavState.backTitle}` : '문서로 돌아가기')
           : hostNavState.backTitle
           ? `이전 문서: ${hostNavState.backTitle}`
           : '이전 문서';
+        if (typeof backBtn.setAttribute === 'function') backBtn.setAttribute('aria-label', label);
         if (backBtn.dataset.tipMode === 'pill') {
           backBtn.dataset.tip = label;
           backBtn.dataset.key = 'Alt+←';
@@ -1514,6 +1518,7 @@
           : hostNavState.forwardTitle
           ? `다음 문서: ${hostNavState.forwardTitle}`
           : '다음 문서';
+        if (typeof fwdBtn.setAttribute === 'function') fwdBtn.setAttribute('aria-label', label);
         if (fwdBtn.dataset.tipMode === 'pill') {
           fwdBtn.dataset.tip = label;
           fwdBtn.dataset.key = 'Alt+→';

@@ -1,6 +1,6 @@
 [package]
 name = "mdview"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Lightweight, zero-glitch local Markdown viewer for Windows (ARM64 & x64)"
 
