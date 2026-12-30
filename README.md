@@ -3,7 +3,9 @@
 Windows(x64 / ARM64)용 초경량 네이티브 Markdown · 코드 · 이미지 뷰어입니다.  
 Rust (`tao` + `wry` WebView2 + `comrak` + `syntect` + `ammonia`) 기반으로 Electron 없이 단일 실행 파일로 동작합니다.
 
-![mdview 다크 모드 스크린샷](./docs/screenshots/dark-mode.png)
+| 다크 모드 | 라이트 모드 |
+| :---: | :---: |
+| ![mdview 다크 모드 스크린샷](./docs/screenshots/dark-mode.png) | ![mdview 라이트 모드 스크린샷](./docs/screenshots/light-mode.png) |
 
 ## 주요 기능
 
