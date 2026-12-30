@@ -76,6 +76,14 @@ cargo build --release --manifest-path setup/Cargo.toml
 - `assets/vendor/` — 오프라인 KaTeX · Mermaid 압축 번들 및 폰트
 - `setup/` — x64 / ARM64 통합 설치기 (`mdview-setup`)
 
+## 기여자 (AI)
+
+이 프로젝트의 설계, 구현, 테스트 및 다중 코드 검수에는 다음 AI 모델들이 활용되었습니다.
+
+- **Gemini 4 Neon** — 오케스트레이션, 설계·구현, 통합 검증
+- **GPT-6.3-Astra** — 독립 병렬 구현, 상호 코드 리뷰, 다중 블라인드 전수 검수
+- **Claude Opus 5.6** — 다중 블라인드 전수 검수, 보안·엣지 케이스 검증
+
 ## 라이선스
 
 [MIT License](./LICENSE)
