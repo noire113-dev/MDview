@@ -3,6 +3,8 @@
 Windows(x64 / ARM64)용 초경량 네이티브 Markdown · 코드 · 이미지 뷰어입니다.  
 Rust (`tao` + `wry` WebView2 + `comrak` + `syntect` + `ammonia`) 기반으로 Electron 없이 단일 실행 파일로 동작합니다.
 
+![mdview 다크 모드 스크린샷](./docs/screenshots/dark-mode.png)
+
 ## 주요 기능
 
 - **완전한 오프라인 Markdown 렌더링**: GFM 표·체크리스트·각주·GitHub Alerts, `syntect` 오프라인 코드 구문 강조, 온디맨드 KaTeX 수식 및 Mermaid 다이어그램 지원, `ammonia` HTML 새니타이징
