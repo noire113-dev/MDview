@@ -1,0 +1,16 @@
+# Rust build outputs & release staging
+/target/
+/setup/target/
+/dist/
+*.exe
+*.pdb
+
+# Local agent handoff / internal logs
+AGENTS.md
+SUMMARY.md
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
